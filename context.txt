@@ -1,0 +1,31 @@
+PROJECT CONTEXT — Launchpad X RGB Light Controller
+==================================================
+
+HARDWARE & SETUP:
+- Novation Launchpad X (8x8 grid) in Programmer Mode
+- Python 3.14.0, virtualenv environment
+- Uses mido library for MIDI communication via SysEx commands
+- Goal: Control DMX lighting via USB-DMX adapter (currently only Launchpad interface implemented)
+
+CURRENT FEATURES:
+-----------------
+The Launchpad is configured as an 8-channel RGB light controller:
+
+• Row 8 (notes 81–88): Light indicators — displays current colour of each virtual light
+• Rows 7–2 (notes 71–21): Colour selector rows, one colour per row:
+    - Row 7: Red     | Row 6: Green   | Row 5: Blue
+    - Row 4: Yellow  | Row 3: Cyan    | Row 2: Magenta
+• Row 1 (notes 11–18): Global controls:
+    - Pad 1: Set ALL lights to White
+    - Pads 2–7: Set ALL lights to that row's colour
+    - Pad 8: Turn ALL lights OFF
+
+OPTIONS INTERFACE:
+------------------
+Four control keys on the right side (below encoders) toggle optional features.
+LED indicators in column 8 light up white when enabled, dim grey when disabled:
+
+• Control Key 1 (CC 89): Auto-Dim - fades out lights within preset time at 40fps
+• Control Key 2 (CC 79): Sync Mode - not implemented
+• Control Key 3 (CC 69): Strobe FX - not implemented
+• Control Key 4 (CC 59): Chase Pattern - not implemented
