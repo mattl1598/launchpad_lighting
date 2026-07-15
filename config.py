@@ -1,16 +1,18 @@
 
 DEBUG = False
 
+SPOTIFY_MODE = False
+
 # ─── DMX Output Configuration ────────────────────────────────────────────────────
-DMX_ENABLED = True
+DMX_ENABLED = False
 
 # Your FT232R USB UART COM port.
 # Check Windows Device Manager or QLC+ to find the actual COM number.
-DMX_SERIAL_PORT = "COM3"
+DMX_SERIAL_PORT = "COM5"
 
 # OpenDMX / FT232R raw DMX settings.
 DMX_BAUDRATE = 250000
-DMX_UNIVERSE_SIZE = 512
+DMX_UNIVERSE_SIZE = 24
 DMX_REFRESH_HZ = 40
 
 # Light mapping:
@@ -24,7 +26,7 @@ DMX_CHANNELS_PER_LIGHT = 3
 DMX_INPUT_MAX = 127
 
 # ─── Auto-Fade Configuration ──────────────────────────────────────────────────
-AUTO_FADE_DURATION_MS = 750  # Total fade duration in milliseconds (1.5s)
+AUTO_FADE_DURATION_MS = 750  # Total fade duration in milliseconds
 AUTO_FADE_UPDATE_INTERVAL_MS = 25  # How often to update fade levels
 
 # ─── Launchpad X MIDI port names (Windows / python-rtmidi) ─────────────────────
@@ -52,7 +54,7 @@ SYNC_CLOCK_TICKS_PER_BEAT = 24  # Standard MIDI clock: 24 pulses per quarter not
 SYNC_LIGHTS_PER_BEAT = 3  # Number of random lights to change each beat
 
 # ─── Audio Volume → MIDI Loop Configuration ───────────────────────────────────
-AUDIO_VOLUME_TO_MIDI_ENABLED = True
+AUDIO_VOLUME_TO_MIDI_ENABLED = False
 
 # The virtual MIDI output that Python sends analysed audio volume into.
 # For LoopBe, this is usually the same visible port name as the input.
@@ -124,6 +126,12 @@ OPTIONS = {
 OPTION_INDICATOR_COLOUR = (127, 127, 127)  # Bright white when enabled
 OPTION_DISABLED_COLOUR = (1, 1, 1)  # Dim grey when disabled
 
+MODE_COLOURS = {
+	"live":     (0, 0, 127),    # Blue
+	"record":   (127, 0, 0),    # Red
+	"playback": (0, 127, 0),    # Green
+}
+
 # Row 1: global control pads (notes 11–18)
 # Each entry: note → (colour, label)
 BOTTOM_ROW_ACTIONS: dict[int, tuple[tuple[int, int, int], str]] = {
@@ -136,3 +144,7 @@ BOTTOM_ROW_ACTIONS: dict[int, tuple[tuple[int, int, int], str]] = {
 	17: ((127, 0, 127), "Magenta"),
 	18: (COLOUR_OFF, "Off"),
 }
+
+CHASE_STEP_DELAY_MS = 60
+CHASE_TRAIL_STEPS = 7
+CHASE_BRIGHTNESS_FALLOFF = 0.5

@@ -3,6 +3,8 @@ import time
 
 import serial
 
+from config import DMX_ENABLED, DMX_START_CHANNEL, DMX_CHANNELS_PER_LIGHT, DMX_INPUT_MAX
+
 
 class OpenDmxOutput:
     """
@@ -199,4 +201,18 @@ def send_light_states_to_dmx(
         start_channel=start_channel,
         channels_per_light=channels_per_light,
         input_max=input_max,
+    )
+
+
+def output_light_states_to_dmx(dmx_out, light_states):
+    """Send the current 8 RGB light states to DMX."""
+    if not DMX_ENABLED or dmx_out is None:
+        return
+
+    send_light_states_to_dmx(
+        dmx=dmx_out,
+        light_states=light_states,
+        start_channel=DMX_START_CHANNEL,
+        channels_per_light=DMX_CHANNELS_PER_LIGHT,
+        input_max=DMX_INPUT_MAX,
     )

@@ -37,133 +37,21 @@ import math
 import numpy as np
 import sounddevice as sd
 import pywinctl as pwc
+
+from audio_sync import trigger_sync_beat, should_trigger_loud_flash
 from now_playing import get_current_track_palette
-from dmx_output import OpenDmxOutput, send_light_states_to_dmx
+from dmx_output import OpenDmxOutput, send_light_states_to_dmx, output_light_states_to_dmx
 
 from config import *
+from globals import *
+from launchpad import *
 
-# Flat lookup: note number → (column_index, colour) for colour-row pads
-NOTE_TO_COLOUR: dict[int, tuple[int, tuple[int, int, int]]] = {}
-
-SYNC_COLOURS = []
-
-def scale_palette_for_launchpad(palette: np.ndarray) -> list[tuple[int, int, int]]:
-	"""Scale a 6-colour RGB palette from 0–255 values down to Launchpad 0–127 values."""
-	palette = np.asarray(palette)
-
-	if palette.shape != (6, 3):
-		raise ValueError(f"Palette must be a NumPy array with shape (6, 3), got {palette.shape}")
-
-	scaled_palette = np.clip(palette, 0, 255)
-	scaled_palette = np.rint((scaled_palette / 255) * 127).astype(int)
-
-	return [tuple(map(int, colour)) for colour in scaled_palette]
-
-def rebuild_colour_lookup():
-	"""Rebuild colour lookup tables after COLOUR_ROWS changes."""
-	NOTE_TO_COLOUR.clear()
-
-	for notes, colour, _ in COLOUR_ROWS:
-		for col, note in enumerate(notes):
-			NOTE_TO_COLOUR[note] = (col, colour)
-
-	SYNC_COLOURS.clear()
-	SYNC_COLOURS.extend([
-		COLOUR_WHITE,
-		*(colour for _, colour, _ in COLOUR_ROWS),
-	])
-
-def set_colour_palette(palette: np.ndarray, outport=None, light_states=None):
-	"""Replace the 6-colour palette using a NumPy RGB array.
-
-	Input colours are 0–255 RGB and are scaled to Launchpad's 0–127 RGB range.
-	If outport is provided, the Launchpad UI is redrawn immediately.
-	"""
-	scaled_palette = scale_palette_for_launchpad(palette)
-
-	for row_index, rgb in enumerate(scaled_palette):
-		notes, _, label = COLOUR_ROWS[row_index]
-		COLOUR_ROWS[row_index] = (notes, rgb, label)
-
-	for note, (_, label) in BOTTOM_ROW_ACTIONS.items():
-		if note in range(12, 18):
-			BOTTOM_ROW_ACTIONS[note] = (scaled_palette[note - 12], label)
-
-	rebuild_colour_lookup()
-
-	if outport is not None and light_states is not None:
-		draw_ui(outport, light_states)
 
 rebuild_colour_lookup()
 
-def scale_palette_for_launchpad(palette: np.ndarray) -> list[tuple[int, int, int]]:
-	"""Scale a 6-colour RGB palette from 0–255 values down to Launchpad 0–127 values."""
-	palette = np.asarray(palette)
-
-	if palette.shape != (6, 3):
-		raise ValueError(f"Palette must be a NumPy array with shape (6, 3), got {palette.shape}")
-
-	scaled_palette = np.clip(palette, 0, 255)
-	scaled_palette = np.rint((scaled_palette / 255) * 127).astype(int)
-
-	return [tuple(map(int, colour)) for colour in scaled_palette]
-
-def rebuild_colour_lookup():
-	"""Rebuild colour lookup tables after COLOUR_ROWS changes."""
-	NOTE_TO_COLOUR.clear()
-
-	for notes, colour, _ in COLOUR_ROWS:
-		for col, note in enumerate(notes):
-			NOTE_TO_COLOUR[note] = (col, colour)
-
-	SYNC_COLOURS.clear()
-	SYNC_COLOURS.extend([
-		COLOUR_WHITE,
-		*(colour for _, colour, _ in COLOUR_ROWS),
-	])
-
-def set_colour_palette(palette: np.ndarray, outport=None, light_states=None):
-	"""Replace the 6-colour palette using a NumPy RGB array.
-
-	Expected input:
-	    np.array([
-	        [255, 0, 0],
-	        [0, 255, 0],
-	        [0, 0, 255],
-	        [255, 255, 0],
-	        [0, 255, 255],
-	        [255, 0, 255],
-	    ])
-
-	Input colours are 0–255 RGB and are scaled to Launchpad's 0–127 RGB range.
-	If outport is provided, the Launchpad UI is redrawn immediately.
-	"""
-	scaled_palette = scale_palette_for_launchpad(palette)
-
-	for row_index, rgb in enumerate(scaled_palette):
-		notes, _, label = COLOUR_ROWS[row_index]
-		COLOUR_ROWS[row_index] = (notes, rgb, label)
-
-	for note, (_, label) in BOTTOM_ROW_ACTIONS.items():
-		if note in range(12, 18):
-			BOTTOM_ROW_ACTIONS[note] = (scaled_palette[note - 12], label)
-
-	rebuild_colour_lookup()
-
-	if outport is not None and light_states is not None:
-		draw_ui(outport, light_states)
-
-rebuild_colour_lookup()
-
-# Options state tracking
-options_enabled: dict[int, bool] = {pad_idx: False for pad_idx in OPTIONS}
-
-# Auto-fade state per light channel
-fade_state: list[dict | None] = [None] * NUM_LIGHTS  # Per-channel fade info or None if not fading
-
+mode_state = "live"  # One of: "live", "record", "playback"
 
 # ─── Port discovery ────────────────────────────────────────────────────────────
-
 
 def find_launchpad_ports():
 	in_names = mido.get_input_names()
@@ -206,23 +94,6 @@ def find_clock_port():
 	return clock_in
 
 
-def choose_sync_colour(current_colour: tuple[int, int, int]) -> tuple[int, int, int]:
-	"""Pick a random colour for Sync Mode.
-
-	If Auto-Dim is enabled, any configured colour is valid.
-	If Auto-Dim is disabled, avoid choosing the light's current colour.
-	"""
-	if options_enabled.get(89, False):  # Auto-Dim enabled
-		return random.choice(SYNC_COLOURS)
-
-	available_colours = [colour for colour in SYNC_COLOURS if colour != current_colour]
-
-	if not available_colours:
-		return current_colour
-
-	return random.choice(available_colours)
-
-
 def trigger_full_colour_flash(outport, light_states: list[tuple[int, int, int]]):
 	"""Set all 8 lights to one random colour, like pressing a bottom-row colour pad."""
 	rgb = random.choice(SYNC_COLOURS)
@@ -234,46 +105,6 @@ def trigger_full_colour_flash(outport, light_states: list[tuple[int, int, int]])
 	debug(f"⚡ Loud flash: all lights set to {rgb}")
 
 
-def should_trigger_loud_flash(
-		volume: int,
-		last_volume_state: dict[str, float | int | None],
-) -> bool:
-	"""Detect a large, fast increase in incoming audio volume CC."""
-	now_ms = time.time() * 1000
-	previous_volume = last_volume_state["volume"]
-	previous_time_ms = last_volume_state["time_ms"]
-	last_flash_ms = last_volume_state["last_flash_ms"]
-
-	last_volume_state["volume"] = volume
-	last_volume_state["time_ms"] = now_ms
-
-	if previous_volume is None or previous_time_ms is None:
-		return False
-
-	volume_jump = volume - previous_volume
-	time_delta_ms = now_ms - previous_time_ms
-	time_since_flash_ms = now_ms - last_flash_ms
-
-	return (
-			volume_jump >= LOUD_FLASH_VOLUME_JUMP_THRESHOLD
-			and time_delta_ms <= LOUD_FLASH_WINDOW_MS
-			and time_since_flash_ms >= LOUD_FLASH_COOLDOWN_MS
-	)
-
-
-def trigger_sync_beat(outport, light_states: list[tuple[int, int, int]]):
-	"""Change up to SYNC_LIGHTS_PER_BEAT random lights on each Sync Mode beat."""
-	light_count = max(1, min(SYNC_LIGHTS_PER_BEAT, NUM_LIGHTS))
-	columns = random.sample(range(NUM_LIGHTS), light_count)
-
-	for column in columns:
-		rgb = choose_sync_colour(light_states[column])
-		light_states[column] = rgb
-		set_light_with_fade(outport, column, rgb)
-
-	debug(f"🎵 Sync beat: changed lights {[column + 1 for column in columns]}")
-	
-	
 def find_audio_volume_midi_out_port():
 	out_names = mido.get_output_names()
 
@@ -291,81 +122,46 @@ def find_audio_volume_midi_out_port():
 	return audio_volume_out
 
 
-# ─── SysEx helpers ────────────────────────────────────────────────────────────
+# ─── Shared pad message handler ───────────────────────────────────────────────
 
-def enter_programmer_mode(outport):
-	outport.send(mido.Message("sysex", data=SYSEX_STANDALONE_PROGRAMMER))
-	print("✓ Entered Programmer Mode")
-
-
-def set_led_rgb(outport, led_index, r, g, b):
-	data = SYSEX_HEADER + [LED_LIGHTING_CMD, 0x03, led_index, r, g, b]
-	outport.send(mido.Message("sysex", data=data))
-
-
-def start_fade(outport, col: int, target_colour: tuple[int, int, int]):
-	"""Start an auto-fade for a light channel from its current colour to black."""
-	if not options_enabled.get(89, False):  # Auto-Fade disabled (CC 89)
+def process_pad_message(msg, daw_outport, light_states, dmx_out):
+	"""Apply a pad note_on message to the lights, exactly as in live mode."""
+	if msg.type != "note_on" or msg.velocity == 0:
 		return
 
-	r, g, b = target_colour
-	fade_state[col] = {
-		'r': r, 'g': g, 'b': b,
-		'start_time': time.time() * 1000,  # milliseconds
-		'duration': AUTO_FADE_DURATION_MS,
-		'outport': outport,
-		'col': col,
-	}
+	note = msg.note
 
+	# ── Top row: turn individual light off ───────────────────────
+	if note in INDICATOR_ROW:
+		column = INDICATOR_ROW.index(note)
+		fade_state[column] = None
+		light_states[column] = COLOUR_OFF
+		set_led_rgb(daw_outport, INDICATOR_ROW[column], *COLOUR_OFF)
+		output_light_states_to_dmx(dmx_out, light_states)
 
-def set_light_with_fade(outport, column: int, rgb: tuple[int, int, int]):
-	"""Set a light to a colour. If auto-fade is enabled, also start fading it."""
-	r, g, b = rgb
-
-	if options_enabled.get(89, False):  # Auto-Fade enabled (CC 89)
-		start_fade(outport, column, rgb)
-	else:
-		# Just set the light directly without fade
-		set_led_rgb(outport, INDICATOR_ROW[column], r, g, b)
-
-
-def update_fades(dmx_out, light_states):
-	"""Background thread to continuously update fading lights."""
-	while True:
-		time.sleep(AUTO_FADE_UPDATE_INTERVAL_MS / 1000.0)
-
-		current_time = time.time() * 1000
-		dmx_needs_update = False
-
-		for column in range(NUM_LIGHTS):
-			state = fade_state[column]
-			if state is None:
-				continue
-
-			elapsed = current_time - state['start_time']
-
-			if elapsed >= state['duration']:
-				# Fade complete — turn off and clear state
-				r, g, b = COLOUR_OFF
-				set_led_rgb(state['outport'], INDICATOR_ROW[column], r, g, b)
-				light_states[column] = (r, g, b)
-				fade_state[column] = None
-				dmx_needs_update = True
-				debug(f"🌙 Light {column + 1}: fade complete")
-			else:
-				# Calculate remaining brightness (linear fade to black)
-				remaining_ratio = max(0.0, (state['duration'] - elapsed) / state['duration'])
-				r = int(state['r'] * remaining_ratio)
-				g = int(state['g'] * remaining_ratio)
-				b = int(state['b'] * remaining_ratio)
-
-				set_led_rgb(state['outport'], INDICATOR_ROW[column], r, g, b)
-				light_states[column] = (r, g, b)
-				dmx_needs_update = True
-
-		if dmx_needs_update:
+	# ── Colour rows: set individual light ────────────────────────
+	elif note in NOTE_TO_COLOUR:
+		column, rgb = NOTE_TO_COLOUR[note]
+		light_states[column] = rgb
+		if options_enabled[59]:
+			start_led_chase(daw_outport, column, rgb)
+		else:
+			set_light_with_fade(daw_outport, column, rgb)
 			output_light_states_to_dmx(dmx_out, light_states)
 
+	# ── Bottom row: global controls ──────────────────────────────
+	elif note in BOTTOM_ROW_ACTIONS:
+		if options_enabled[89] and note == 18:
+			trigger_sync_beat(daw_outport, light_states)
+		else:
+			rgb, label = BOTTOM_ROW_ACTIONS[note]
+			for column in range(NUM_LIGHTS):
+				light_states[column] = rgb
+				set_light_with_fade(daw_outport, column, rgb)
+			output_light_states_to_dmx(dmx_out, light_states)
+
+
+# ─── Thread functions ─────────────────────────────────────────────────────────
 
 def fade_thread_func(dmx_out, light_states):
 	"""Thread function for auto-fade updates."""
@@ -374,6 +170,7 @@ def fade_thread_func(dmx_out, light_states):
 
 def audio_volume_thread_func(audio_volume_midi_out_name):
 	"""Capture bass and overall audio volume, then send them as MIDI CCs into the virtual MIDI loop."""
+	global audio_volume_outport
 	last_sent_bass_volume = None
 	last_sent_overall_volume = None
 
@@ -442,26 +239,30 @@ def audio_volume_thread_func(audio_volume_midi_out_name):
 			debug(f"🎚 Overall volume CC {AUDIO_OVERALL_VOLUME_CC}: {overall_volume_cc}")
 
 	try:
-		with (
-			mido.open_output(audio_volume_midi_out_name) as audio_volume_outport,
-			sd.InputStream(
-				channels=2,
-				samplerate=AUDIO_SAMPLE_RATE,
-				blocksize=AUDIO_BLOCK_SIZE,
-				callback=audio_callback,
-			),
-		):
+		with mido.open_output(audio_volume_midi_out_name) as audio_volume_outport:
 			print(f"✓ Audio volume MIDI output opened: {audio_volume_midi_out_name}")
-			print("✓ Bass + overall audio analyser started")
-			while True:
-				time.sleep(1)
+
+			if AUDIO_VOLUME_TO_MIDI_ENABLED:
+				with sd.InputStream(
+						channels=2,
+						samplerate=AUDIO_SAMPLE_RATE,
+						blocksize=AUDIO_BLOCK_SIZE,
+						callback=audio_callback,
+				):
+					print("✓ Bass + overall audio analyser started")
+					while not shutdown_event.is_set():
+						time.sleep(1)
+			else:
+				while not shutdown_event.is_set():
+					time.sleep(1)
 
 	except Exception as exc:
+		audio_volume_outport = None
 		print(f"⚠ Audio volume analyser stopped: {exc}")
 
 
-def clock_thread_func(clock_port_name, daw_outport, light_states):
-	"""Listen for external MIDI clock, bass volume CC, and overall volume CC."""
+def clock_thread_func(clock_port_name, daw_outport, light_states, dmx_out):
+	"""Listen for external MIDI clock, bass/overall volume CCs, and playback pad messages."""
 	sync_clock_ticks = 0
 	overall_volume = 0
 	last_volume_state = {
@@ -472,12 +273,39 @@ def clock_thread_func(clock_port_name, daw_outport, light_states):
 
 	with mido.open_input(clock_port_name) as clock_inport:
 		print(f"✓ MIDI clock input opened: {clock_port_name}")
+		clock_inport.callback = None  # Ensure we can break from the loop
 
 		for msg in clock_inport:
+			if shutdown_event.is_set():
+				break
+
+			# ── Playback mode: replay recorded note_on presses ────────────
+			if mode_state == "playback" and msg.type == "note_on":
+				debug(f"▶ Playback: {msg}")
+				process_pad_message(msg, daw_outport, light_states, dmx_out)
+				continue
+
+			if mode_state == "playback" and msg.type == "control_change" and msg.control in OPTIONS:
+				debug(f"▶ Playback: {msg}")
+				cc_value = msg.control
+				if msg.value > 0:
+					options_enabled[cc_value] = not options_enabled[cc_value]
+					if options_enabled[cc_value]:
+						set_control_pad_rgb(daw_outport, cc_value, *OPTION_INDICATOR_COLOUR)
+					else:
+						set_control_pad_rgb(daw_outport, cc_value, *OPTION_DISABLED_COLOUR)
+					if cc_value == 89 and options_enabled[cc_value]:
+						for column in range(NUM_LIGHTS):
+							rgb = light_states[column]
+							if rgb != COLOUR_OFF:
+								start_fade(daw_outport, column, rgb)
+					debug(
+						f"⚙ Playback option {OPTIONS[cc_value]}: {'ENABLED' if options_enabled[cc_value] else 'DISABLED'}")
+				continue
+
 			if msg.type == "clock":
 				if options_enabled.get(79, False):  # Sync Mode enabled
 					sync_clock_ticks += 1
-					# print(f"clock {sync_clock_ticks}")
 
 					ticks_per_sync_beat = SYNC_CLOCK_TICKS_PER_BEAT
 					if options_enabled.get(19, False):  # Double BPM enabled
@@ -518,111 +346,6 @@ def clock_thread_func(clock_port_name, daw_outport, light_states):
 				debug("▶ MIDI clock STOP")
 
 
-def choose_sync_colour(current_colour: tuple[int, int, int]) -> tuple[int, int, int]:
-	"""Pick a random colour for Sync Mode.
-
-	If Auto-Dim is enabled, any configured colour is valid.
-	If Auto-Dim is disabled, avoid choosing the light's current colour.
-	"""
-	if options_enabled.get(89, False):  # Auto-Dim enabled
-		return random.choice(SYNC_COLOURS)
-
-	available_colours = [colour for colour in SYNC_COLOURS if colour != current_colour]
-
-	if not available_colours:
-		return current_colour
-
-	return random.choice(available_colours)
-
-
-def trigger_sync_beat(outport, light_states: list[tuple[int, int, int]]):
-	"""Change up to SYNC_LIGHTS_PER_BEAT random lights on each Sync Mode beat."""
-	light_count = max(1, min(SYNC_LIGHTS_PER_BEAT, NUM_LIGHTS))
-	columns = random.sample(range(NUM_LIGHTS), light_count)
-
-	for column in columns:
-		rgb = choose_sync_colour(light_states[column])
-		light_states[column] = rgb
-		set_light_with_fade(outport, column, rgb)
-
-	debug(f"🎵 Sync beat: changed lights {[column + 1 for column in columns]}")
-
-
-def set_control_pad_rgb(outport, pad_index, r, g, b):
-	"""Set the RGB colour of a control pad (right-side buttons below encoders)."""
-	data = SYSEX_HEADER + [LED_LIGHTING_CMD, CONTROL_PAD_LIGHTING_CMD, pad_index, r, g, b]
-	outport.send(mido.Message("sysex", data=data))
-
-
-def set_bpm_flash(outport, key):
-	"""Flash the LEDs at the given BPM."""
-	data = SYSEX_HEADER + [
-		LED_LIGHTING_CMD,  # Command byte
-		0x01,  # Lighting type: Flashing
-		key,  # LED index
-		0x00,  # Colour B (off) - RGB values
-		0x03  # Colour A (white) - RGB values
-	]
-	outport.send(mido.Message("sysex", data=data))
-
-
-def draw_ui(outport, light_states):
-	"""Repaint the entire UI:
-	- Row 8: each pad shows the current colour of that light
-	- Rows 7–2: each row lit uniformly in its own colour
-	- Row 1: global controls — White, 6 colours, Off
-	- Control pads (right side): indicator lights show enabled/disabled state
-	"""
-	# Indicator row
-	for column, rgb in enumerate(light_states):
-		set_led_rgb(outport, INDICATOR_ROW[column], *rgb)
-
-	# Colour selector rows
-	for notes, rgb, _ in COLOUR_ROWS:
-		for note in notes:
-			set_led_rgb(outport, note, *rgb)
-
-	# Bottom global control row
-	for note, (rgb, _) in BOTTOM_ROW_ACTIONS.items():
-		set_led_rgb(outport, note, *rgb)
-
-	# Options interface — control pad brightness indicates state
-	for pad_idx, enabled in options_enabled.items():
-		rgb = OPTION_INDICATOR_COLOUR if enabled else OPTION_DISABLED_COLOUR
-		set_control_pad_rgb(outport, pad_idx, *rgb)
-
-	# set_bpm_flash(outport, 99)
-
-
-def clear_all_leds(outport):
-	for note in range(11, 99):
-		set_led_rgb(outport, note, 0, 0, 0)
-	# Also clear control pads
-	for pad_idx in range(4):
-		set_control_pad_rgb(outport, pad_idx, 0, 0, 0)
-
-	set_control_pad_rgb(outport, 99, 0, 0, 0)
-
-
-def debug(msg):
-	if DEBUG:
-		print(msg)
-		
-	
-def output_light_states_to_dmx(dmx_out, light_states):
-	"""Send the current 8 RGB light states to DMX."""
-	if not DMX_ENABLED or dmx_out is None:
-		return
-
-	send_light_states_to_dmx(
-		dmx=dmx_out,
-		light_states=light_states,
-		start_channel=DMX_START_CHANNEL,
-		channels_per_light=DMX_CHANNELS_PER_LIGHT,
-		input_max=DMX_INPUT_MAX,
-	)
-
-
 def spotify_now_playing_thread_func(daw_outport, light_states):
 	"""Watch Spotify's window title and update the Launchpad palette when the track changes."""
 	last_title = None
@@ -648,10 +371,10 @@ def spotify_now_playing_thread_func(daw_outport, light_states):
 				palette = get_current_track_palette(colour_count=6)
 				set_colour_palette(palette, daw_outport, light_states)
 				print("✓ Updated Launchpad colour palette from current Spotify track")
-			except Exception as exc:
-				print(f"⚠ Could not update Spotify palette: {exc}")
+			except Exception as e:
+				print(f"⚠ Could not update Spotify palette: {e}")
 
-	def changedTitleCB(title):
+	def changed_title_cb(title):
 		update_palette_from_now_playing(title)
 
 	try:
@@ -667,9 +390,9 @@ def spotify_now_playing_thread_func(daw_outport, light_states):
 		if spotify_window.title and spotify_window.title != "Spotify Premium":
 			update_palette_from_now_playing(spotify_window.title)
 
-		spotify_window.watchdog.start(changedTitleCB=changedTitleCB)
+		spotify_window.watchdog.start(changedTitleCB=changed_title_cb)
 
-		while True:
+		while not shutdown_event.is_set():
 			time.sleep(1)
 
 	except Exception as exc:
@@ -679,6 +402,7 @@ def spotify_now_playing_thread_func(daw_outport, light_states):
 # ─── Main loop ─────────────────────────────────────────────────────────────────
 
 def main():
+	global mode_state
 	daw_out_name, midi_in_name = find_launchpad_ports()
 	clock_in_name = find_clock_port()
 	audio_volume_midi_out_name = find_audio_volume_midi_out_port()
@@ -711,14 +435,17 @@ def main():
 	):
 		enter_programmer_mode(daw_outport)
 		time.sleep(0.2)
-		draw_ui(daw_outport, light_states)
+		clear_all_leds(daw_outport)
+		time.sleep(0.2)
+		draw_ui(daw_outport, light_states, current_mode_state="live")
 
-		spotify_now_playing_thread = threading.Thread(
-			target=spotify_now_playing_thread_func,
-			args=(daw_outport, light_states),
-			daemon=True,
-		)
-		spotify_now_playing_thread.start()
+		if SPOTIFY_MODE:
+			spotify_now_playing_thread = threading.Thread(
+				target=spotify_now_playing_thread_func,
+				args=(daw_outport, light_states),
+				daemon=True,
+			)
+			spotify_now_playing_thread.start()
 
 		print("── Launchpad X RGB Light Controller ──")
 		print("Colour rows (2–7): press a pad to set that column's light.")
@@ -738,7 +465,7 @@ def main():
 		fade_thread.start()
 
 		# Start audio analyser, if available
-		if AUDIO_VOLUME_TO_MIDI_ENABLED and audio_volume_midi_out_name:
+		if audio_volume_midi_out_name:
 			audio_volume_thread = threading.Thread(
 				target=audio_volume_thread_func,
 				args=(audio_volume_midi_out_name,),
@@ -750,87 +477,100 @@ def main():
 		if clock_in_name:
 			clock_thread = threading.Thread(
 				target=clock_thread_func,
-				args=(clock_in_name, daw_outport, light_states),
+				args=(clock_in_name, daw_outport, light_states, dmx_out),
 				daemon=True,
 			)
 			clock_thread.start()
 
-		# sync_clock_ticks = 0
-
 		try:
 			debug("🔍 DEBUG MODE: Press any button to see its MIDI message details\n")
 
-			for msg in midi_inport:
-				# Print EVERY single message without filtering first
+			while not shutdown_event.is_set():
+				for msg in midi_inport.iter_pending():
+					if DEBUG:
+						print(f"▶ RAW MESSAGE: type={msg.type}, full_msg={msg}")
 
-				if DEBUG:
-					print(f"▶ RAW MESSAGE: type={msg.type}, full_msg={msg}")
+						if hasattr(msg, 'note'):
+							print(f"   → Has note attribute: {msg.note}")
+						if hasattr(msg, 'control'):
+							print(f"   → Has control attribute: {msg.control}")
+						if hasattr(msg, 'value'):
+							print(f"   → Has value attribute: {msg.value}")
 
-					if hasattr(msg, 'note'):
-						print(f"   → Has note attribute: {msg.note}")
-					if hasattr(msg, 'control'):
-						print(f"   → Has control attribute: {msg.control}")
-					if hasattr(msg, 'value'):
-						print(f"   → Has value attribute: {msg.value}")
+					# Now process based on type
+					if msg.type == "note_on" and msg.velocity > 0:
+						note = msg.note
+						debug(f"▶ NOTE_ON: note={note}, velocity={msg.velocity}")
 
-				# Now process based on type
-				if msg.type == "note_on" and msg.velocity > 0:
-					note = msg.note
-					debug(f"▶ NOTE_ON: note={note}, velocity={msg.velocity}")
+						# ── Record mode: forward all button presses to the audio volume loopback ──
+						if mode_state == "record" and audio_volume_outport is not None:
+							audio_volume_outport.send(msg)
+							debug(f"⏺ Record: forwarded {msg}")
 
-					# ── Top row: turn individual light off ───────────────────────
-					if note in INDICATOR_ROW:
-						column = INDICATOR_ROW.index(note)
-						fade_state[column] = None
-						light_states[column] = COLOUR_OFF
-						set_led_rgb(daw_outport, INDICATOR_ROW[column], *COLOUR_OFF)
-						output_light_states_to_dmx(dmx_out, light_states)
-						print(f"  ★ Light {column + 1}: OFF")
+						process_pad_message(msg, daw_outport, light_states, dmx_out)
 
-					# ── Colour rows: set individual light ────────────────────────
-					elif note in NOTE_TO_COLOUR.keys():
-						column, rgb = NOTE_TO_COLOUR[note]
-						light_states[column] = rgb
-						set_light_with_fade(daw_outport, column, rgb)  # Start auto-fade for this light
-						output_light_states_to_dmx(dmx_out, light_states)
-						label = next(lbl for n, _, lbl in COLOUR_ROWS if note in n)
-						# print(f"  ★ Light {column + 1}: {label}")
+					elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+						note = msg.note
+						debug(f"▶ NOTE_OFF: note={note}")
 
-					# ── Bottom row: global controls ──────────────────────────────
-					elif note in BOTTOM_ROW_ACTIONS:
-						rgb, label = BOTTOM_ROW_ACTIONS[note]
+						# ── Record mode: forward note off to the loopback ──────────────
+						if mode_state == "record" and audio_volume_outport is not None:
+							audio_volume_outport.send(msg)
+							debug(f"⏺ Record: forwarded {msg}")
 
-						for column in range(NUM_LIGHTS):
-							light_states[column] = rgb
-							set_light_with_fade(daw_outport, column, rgb)  # Start auto-fade for all lights
+					elif msg.type == "control_change":
+						cc_value = msg.control
+						debug(f"▶ CONTROL_CHANGE: control={cc_value}, value={msg.value}")
 
-						output_light_states_to_dmx(dmx_out, light_states)
-						# print(f"  ★ All lights: {label}")
+						# ── Record mode: forward CC presses to the loopback ──────────
+						if mode_state == "record" and audio_volume_outport is not None:
+							audio_volume_outport.send(msg)
+							debug(f"⏺ Record: forwarded {msg}")
 
-				elif msg.type == "control_change":
-					cc_value = msg.control
-					debug(f"▶ CONTROL_CHANGE: control={cc_value}, value={msg.value}")
+						# ── Options' interface (CC values 89, 79, 69, 59) ────────────────
+						if cc_value in OPTIONS and msg.value > 0:
+							options_enabled[cc_value] = not options_enabled[cc_value]
+							state = "ENABLED" if options_enabled[cc_value] else "DISABLED"
 
-					# ── Options' interface (CC values 89, 79, 69, 59) ────────────────
-					if cc_value in OPTIONS and msg.value > 0:
-						options_enabled[cc_value] = not options_enabled[cc_value]
-						state = "ENABLED" if options_enabled[cc_value] else "DISABLED"
+							# Set indicator LED colour based on enabled/disabled state
+							if options_enabled[cc_value]:
+								set_led_rgb(daw_outport, cc_value, *OPTION_INDICATOR_COLOUR)
+							else:
+								set_led_rgb(daw_outport, cc_value, *OPTION_DISABLED_COLOUR)
 
-						# Set indicator LED colour based on enabled/disabled state
-						if options_enabled[cc_value]:
-							set_led_rgb(daw_outport, cc_value, *OPTION_INDICATOR_COLOUR)
-						else:
-							set_led_rgb(daw_outport, cc_value, *OPTION_DISABLED_COLOUR)
+							# When Auto-Dim is enabled, start fading all currently-lit lights
+							if cc_value == 89 and options_enabled[cc_value]:
+								for column in range(NUM_LIGHTS):
+									rgb = light_states[column]
+									if rgb != COLOUR_OFF:
+										start_fade(daw_outport, column, rgb)
+								debug("🌙 Auto-Dim enabled: started fade on all lit lights")
 
-						print(f"  ⚙ {OPTIONS[cc_value]}: {state}")
+							print(f"  ⚙ {OPTIONS[cc_value]}: {state}")
+						elif cc_value == 98 and msg.value > 0:
+							# Cycle through modes: live → record → playback → live
+							mode_order = ["live", "record", "playback"]
+							current_index = mode_order.index(mode_state)
+							next_index = (current_index + 1) % len(mode_order)
+							mode_state = mode_order[next_index]
 
-				elif msg.type == "sysex":
-					debug(f"▶ SYSEX: data={[hex(b) for b in msg.data]}")
-				else:
-					debug(f"▶ OTHER MESSAGE TYPE: {msg.type}")
+							# Update the control pad LED to reflect the current mode
+							set_control_pad_rgb(daw_outport, 98, *MODE_COLOURS[mode_state])
+							draw_ui(daw_outport, light_states, current_mode_state=mode_state)
+
+							print(f"  ⚙ Mode: {mode_state.upper()}")
+
+					elif msg.type == "sysex":
+						debug(f"▶ SYSEX: data={[hex(b) for b in msg.data]}")
+					else:
+						debug(f"▶ OTHER MESSAGE TYPE: {msg.type}")
+
+				time.sleep(0.001)  # 1ms poll interval — low latency, low CPU
 
 		except KeyboardInterrupt:
 			print("\nShutting down…")
+			shutdown_event.set()
+			time.sleep(0.5)  # Allow threads to finish
 			clear_all_leds(daw_outport)
 			if dmx_out is not None:
 				dmx_out.close()
